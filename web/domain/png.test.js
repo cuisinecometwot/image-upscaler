@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inflateSync } from "node:zlib";
 
-import { crc32, encodePng } from "./png.js";
+import { createPngEncoder, crc32, encodePng } from "./png.js";
 
 // Minimal decoder for what encodePng writes (8-bit RGB/RGBA, any filter).
 function decodePng(bytes) {
@@ -76,4 +76,31 @@ test("alpha=false writes RGB and drops the alpha byte", async () => {
   assert.equal(png.channels, 3);
   const rgb = px.filter((_, i) => i % 4 !== 3);
   assert.deepEqual(png.pixels, new Uint8Array(rgb));
+});
+
+test("createPngEncoder gives the same image when fed in uneven row batches", async () => {
+  const w = 23,
+    h = 101;
+  const px = randomRgba(w, h, 3);
+  const enc = createPngEncoder(w, h, { alpha: false });
+  // A padded buffer with an offset, like a band whose first rows were already emitted.
+  for (const [y0, rows] of [
+    [0, 1],
+    [1, 40],
+    [41, 33],
+    [74, 27],
+  ]) {
+    const buf = new Uint8ClampedArray((rows + 2) * w * 4);
+    buf.set(px.subarray(y0 * w * 4, (y0 + rows) * w * 4), 2 * w * 4);
+    await enc.addRows(buf, rows, 2 * w * 4);
+  }
+  const png = decodePng(new Uint8Array(await (await enc.finish()).arrayBuffer()));
+  assert.deepEqual(png.pixels, new Uint8Array(px.filter((_, i) => i % 4 !== 3)));
+});
+
+test("createPngEncoder rejects a short or long image", async () => {
+  const enc = createPngEncoder(2, 2);
+  await enc.addRows(new Uint8ClampedArray(8), 1);
+  await assert.rejects(enc.finish(), RangeError);
+  await assert.rejects(createPngEncoder(1, 1).addRows(new Uint8ClampedArray(8), 2), RangeError);
 });

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CONTEXT, mirrorIndex, planTiles, targetSize } from "./tiling.js";
+import { CONTEXT, mirrorIndex, planBands, planTiles, targetSize } from "./tiling.js";
 
 test("mirrorIndex reflects without repeating the edge pixel", () => {
   assert.deepEqual(
@@ -60,4 +60,23 @@ test("planTiles rejects bad input", () => {
 test("targetSize supports x2 and x4 only", () => {
   assert.deepEqual(targetSize(1216, 832, 2), { width: 2432, height: 1664 });
   assert.throws(() => targetSize(10, 10, 3), RangeError);
+});
+
+test("planBands covers every row exactly once, in order", () => {
+  for (const [w, h, t] of [
+    [1216, 832, 256],
+    [500, 1000, 384],
+    [100, 50, 256],
+  ]) {
+    const bands = planBands(planTiles(w, h, t));
+    let next = 0;
+    for (const b of bands) {
+      assert.equal(b.fromY, next);
+      assert.ok(b.fromY >= b.y && b.fromY < b.y + b.h);
+      assert.ok(b.tiles.every((x) => x.y === b.y && x.h === b.h));
+      next = b.y + b.h;
+    }
+    assert.equal(next, h);
+    assert.equal(bands.reduce((n, b) => n + b.tiles.length, 0), planTiles(w, h, t).length);
+  }
 });

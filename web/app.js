@@ -1,15 +1,22 @@
 import * as ort from "./vendor/ort.webgpu.min.mjs";
-import { encodePng } from "./domain/png.js";
-import { boxDownscale, resizePlane } from "./domain/resample.js";
-import { MODEL_SCALE, mirrorIndex, planTiles, targetSize } from "./domain/tiling.js";
+import { createPngEncoder } from "./domain/png.js";
+import { createBoxDownscaler, createPlaneResizer, resizePlane } from "./domain/resample.js";
+import { MODEL_SCALE, mirrorIndex, planBands, planTiles, targetSize } from "./domain/tiling.js";
 
 const MODEL_URLS = {
   fp32: new URL("./models/realesr-animevideov3-x4.onnx", import.meta.url).href,
   // Same weights stored/computed in half precision; float32 in/out so the pipeline is unchanged.
   fp16: new URL("./models/realesr-animevideov3-x4-fp16.onnx", import.meta.url).href,
 };
-// The full-res RGBA output buffer (4 bytes/px) has to fit in memory.
+// Output is made and encoded one band of tile rows at a time, so no full-size RGBA buffer
+// exists; what grows with the output is the encoded file itself (PNG Blob).
 const MAX_OUTPUT_PIXELS = 80e6;
+// iOS Safari won't allocate a canvas over 16.7 MP (JPG/WebP need one full-size canvas).
+const MOBILE_CANVAS_MAX_PIXELS = 16777216;
+const IS_MOBILE =
+  navigator.userAgentData?.mobile ??
+  (/iPhone|iPad|iPod|Android/i.test(navigator.userAgent) ||
+    (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
 const WEBP_MAX_EDGE = 16383;
 const PREVIEW_MAX_EDGE = 1600;
 
@@ -195,7 +202,10 @@ function readPixels(bitmap) {
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(bitmap, 0, 0);
-  return ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  // Give the backing store back now instead of whenever GC runs.
+  canvas.width = canvas.height = 0;
+  return data;
 }
 
 function hasAlpha(px) {
@@ -221,10 +231,10 @@ function tileInput(px, W, H, t) {
   return new ort.Tensor("float32", data, [1, 3, t.inH, t.inW]);
 }
 
-// Copies the tile's centre (context cropped off) into the full-size RGBA buffer. For x2 the
-// tile is Lanczos-resized first; the 40px of x4 context covers the filter's reach, so
-// tiles join without seams and no full x4 image is ever held in memory.
-function writeTile(out, OW, y, t, scale) {
+// Copies the tile's centre (context cropped off) into the band's RGBA buffer, whose first
+// row is output row bandY * scale. For x2 the tile is Lanczos-resized first; the 40px of
+// x4 context covers the filter's reach, so tiles join without seams.
+function writeTile(out, OW, y, t, scale, bandY) {
   const mw = t.inW * MODEL_SCALE;
   const mh = t.inH * MODEL_SCALE;
   let planes = [0, 1, 2].map((c) => y.subarray(c * mw * mh, (c + 1) * mw * mh));
@@ -238,7 +248,7 @@ function writeTile(out, OW, y, t, scale) {
   const offY = (t.y - t.inY) * scale;
   for (let r = 0; r < t.h * scale; r++) {
     const srcRow = (r + offY) * pw + offX;
-    let d = ((t.y * scale + r) * OW + t.x * scale) * 4;
+    let d = (((t.y - bandY) * scale + r) * OW + t.x * scale) * 4;
     for (let c = 0; c < t.w * scale; c++, d += 4) {
       const s = srcRow + c;
       // Uint8ClampedArray clamps and rounds for us.
@@ -261,48 +271,73 @@ function canvasToBlob(canvas, type, quality) {
   return new Promise((res) => canvas.toBlob(res, type, quality));
 }
 
-// JPG/WebP have no streaming encoder here, so they need one full-size canvas.
-async function encodeWithCanvas(out, w, h, format) {
+// Where finished output rows go: the streaming PNG encoder, or (JPG/WebP, which have no
+// streaming encoder here) one full-size canvas that rows are painted into band by band.
+function createSink(format, w, h, alpha) {
+  if (format === "image/png") return createPngEncoder(w, h, { alpha });
   const canvas = makeCanvas(w, h);
-  canvas.getContext("2d").putImageData(new ImageData(out, w, h), 0, 0);
-  const blob = await canvasToBlob(canvas, format, 0.95);
-  // Give the backing store back now; Safari otherwise keeps it until GC.
-  canvas.width = canvas.height = 0;
-  if (!blob || blob.type !== format) {
-    throw new Error(
-      `This browser can't encode a ${w}x${h} ${format.slice(6).toUpperCase()}. Choose PNG.`,
-    );
-  }
-  return blob;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error(`This browser can't make a ${w}x${h} canvas. Choose PNG.`);
+  let y = 0;
+  return {
+    async addRows(rgba, rows, start = 0) {
+      const data = new Uint8ClampedArray(rgba.buffer, rgba.byteOffset + start, rows * w * 4);
+      ctx.putImageData(new ImageData(data, w, rows), 0, y);
+      y += rows;
+    },
+    async finish() {
+      const blob = await canvasToBlob(canvas, format, 0.95);
+      // Give the backing store back now; Safari otherwise keeps it until GC.
+      canvas.width = canvas.height = 0;
+      if (!blob || blob.type !== format) {
+        throw new Error(
+          `This browser can't encode a ${w}x${h} ${format.slice(6).toUpperCase()}. Choose PNG.`,
+        );
+      }
+      return blob;
+    },
+  };
 }
 
 // Showing the full result in an <img> means decoding it again at full size, which is
 // enough to kill a phone tab; show a small preview instead (Download has the full file).
-async function makePreview(out, w, h) {
-  const factor = Math.ceil(Math.max(w, h) / PREVIEW_MAX_EDGE);
-  const p = factor > 1 ? boxDownscale(out, w, h, factor) : { data: out, width: w, height: h };
+function previewToBlob(p) {
   const canvas = makeCanvas(p.width, p.height);
   canvas.getContext("2d").putImageData(new ImageData(p.data, p.width, p.height), 0, 0);
   return canvasToBlob(canvas, "image/png");
 }
 
 async function upscale(file, { scale, backend, precision, tileSize, format }, onProgress) {
-  const times = {};
+  const times = { inference: 0, resize: 0, encode: 0 };
   let t0 = performance.now();
   const bitmap = await createImageBitmap(file);
   const W = bitmap.width,
     H = bitmap.height;
-  const px = readPixels(bitmap);
-  bitmap.close();
-  const alpha = hasAlpha(px);
   const target = targetSize(W, H, scale);
   const OW = target.width,
     OH = target.height;
   if (OW * OH > MAX_OUTPUT_PIXELS) {
+    bitmap.close();
     throw new Error(`Image too large for this test page (${W}x${H} -> ${OW}x${OH}).`);
   }
   if (format === "image/webp" && Math.max(OW, OH) > WEBP_MAX_EDGE) {
+    bitmap.close();
     throw new Error(`WebP is limited to ${WEBP_MAX_EDGE}px per side (${OW}x${OH}). Choose PNG.`);
+  }
+  if (format !== "image/png" && IS_MOBILE && OW * OH > MOBILE_CANVAS_MAX_PIXELS) {
+    bitmap.close();
+    const limit = (MOBILE_CANVAS_MAX_PIXELS / 1e6).toFixed(1);
+    throw new Error(`On phones JPG/WebP are limited to ${limit} MP (${OW}x${OH}). Choose PNG.`);
+  }
+  const px = readPixels(bitmap);
+  bitmap.close();
+  const alpha = hasAlpha(px);
+  let alphaResizer = null;
+  if (alpha) {
+    // Alpha skips the AI: it is Lanczos-resized on its own, band by band.
+    const a = new Float32Array(W * H);
+    for (let i = 0; i < a.length; i++) a[i] = px[i * 4 + 3];
+    alphaResizer = createPlaneResizer(a, W, H, OW, OH);
   }
   times.decode = performance.now() - t0;
 
@@ -311,48 +346,55 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
   times.modelLoad = loadMs;
 
   const tiles = planTiles(W, H, tileSize);
-  const out = new Uint8ClampedArray(OW * OH * 4);
+  const bands = planBands(tiles);
+  const sink = createSink(format, OW, OH, alpha);
+  const previewFactor = Math.max(1, Math.ceil(Math.max(OW, OH) / PREVIEW_MAX_EDGE));
+  const preview = createBoxDownscaler(OW, OH, previewFactor);
+  // One band of output rows: the only full-width output buffer, reused for every band.
+  const band = new Uint8ClampedArray(OW * bands[0].h * scale * 4);
   const tileMs = [];
-  t0 = performance.now();
-  for (let i = 0; i < tiles.length; i++) {
-    if (state.cancelled) throw new Error("Cancelled.");
-    const t = tiles[i];
-    const ts = performance.now();
-    const input = tileInput(px, W, H, t);
-    const { output } = await session.run({ input });
-    writeTile(out, OW, output.data, t, scale);
-    input.dispose();
-    output.dispose();
-    tileMs.push(performance.now() - ts);
-    const avg =
-      tileMs.length > 1
-        ? tileMs.slice(1).reduce((a, b) => a + b, 0) / (tileMs.length - 1)
-        : tileMs[0];
-    const eta = Math.round((avg * (tiles.length - i - 1)) / 1000);
-    onProgress((i + 1) / tiles.length, `AI pass: tile ${i + 1}/${tiles.length} · ~${eta}s left`);
+  let n = 0;
+  for (const b of bands) {
+    t0 = performance.now();
+    for (const t of b.tiles) {
+      if (state.cancelled) throw new Error("Cancelled.");
+      const ts = performance.now();
+      const input = tileInput(px, W, H, t);
+      const { output } = await session.run({ input });
+      writeTile(band, OW, output.data, t, scale, b.y);
+      input.dispose();
+      output.dispose();
+      tileMs.push(performance.now() - ts);
+      n++;
+      const avg =
+        tileMs.length > 1
+          ? tileMs.slice(1).reduce((a, c) => a + c, 0) / (tileMs.length - 1)
+          : tileMs[0];
+      const eta = Math.round((avg * (tiles.length - n)) / 1000);
+      onProgress(n / tiles.length, `AI pass: tile ${n}/${tiles.length} · ~${eta}s left`);
+    }
+    times.inference += performance.now() - t0;
+
+    // Only the rows this band adds (the last band overlaps the previous one).
+    const y0 = b.fromY * scale;
+    const y1 = (b.y + b.h) * scale;
+    const start = (y0 - b.y * scale) * OW * 4;
+    t0 = performance.now();
+    if (alphaResizer) alphaResizer.rows(y0, y1, band, { stride: 4, offset: start + 3 });
+    times.resize += performance.now() - t0;
+    t0 = performance.now();
+    await sink.addRows(band, y1 - y0, start);
+    preview.addRows(band, y0, y1 - y0, start);
+    times.encode += performance.now() - t0;
   }
-  times.inference = performance.now() - t0;
 
+  onProgress(1, "Finishing file…");
   t0 = performance.now();
-  if (alpha) {
-    // Alpha skips the AI: Lanczos-resize it on its own straight into the alpha channel.
-    onProgress(1, "Resizing alpha…");
-    const a = new Float32Array(W * H);
-    for (let i = 0; i < a.length; i++) a[i] = px[i * 4 + 3];
-    resizePlane(a, W, H, OW, OH, out, { stride: 4, offset: 3 });
-  }
-  times.resize = performance.now() - t0;
+  const blob = await sink.finish();
+  times.encode += performance.now() - t0;
+  const previewBlob = await previewToBlob(preview.finish());
 
-  onProgress(1, "Encoding…");
-  t0 = performance.now();
-  const blob =
-    format === "image/png"
-      ? await encodePng(out, OW, OH, { alpha })
-      : await encodeWithCanvas(out, OW, OH, format);
-  times.encode = performance.now() - t0;
-  const preview = await makePreview(out, OW, OH);
-
-  return { blob, preview, W, H, target, tiles, tileMs, times, alpha };
+  return { blob, preview: previewBlob, W, H, target, tiles, tileMs, times, alpha };
 }
 
 // ---------- report ----------
