@@ -202,7 +202,11 @@ function readPixels(bitmap) {
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   ctx.drawImage(bitmap, 0, 0);
-  const data = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+  const { width, height } = bitmap;
+  // Free the decoded bitmap before getImageData copies the canvas: two full-size copies
+  // exist at once instead of three.
+  bitmap.close();
+  const data = ctx.getImageData(0, 0, width, height).data;
   // Give the backing store back now instead of whenever GC runs.
   canvas.width = canvas.height = 0;
   return data;
@@ -213,10 +217,20 @@ function hasAlpha(px) {
   return false;
 }
 
+// Tiles are (nearly) all the same size, so their float buffers are reused instead of
+// leaving several MB of garbage per tile for the GC to catch up with.
+const scratch = new Map();
+function scratchBuffer(name, length) {
+  let buf = scratch.get(name);
+  if (!buf || buf.length < length) scratch.set(name, (buf = new Float32Array(length)));
+  return buf.subarray(0, length);
+}
+
 // Builds the CHW float input for one tile; out-of-image context is mirrored like ncnn does.
+// The tensor views a reused buffer, so it must be run before the next tile is built.
 function tileInput(px, W, H, t) {
   const plane = t.inW * t.inH;
-  const data = new Float32Array(3 * plane);
+  const data = scratchBuffer("input", 3 * plane);
   const cols = Int32Array.from({ length: t.inW }, (_, c) => mirrorIndex(t.inX + c, W));
   for (let r = 0; r < t.inH; r++) {
     const rowBase = mirrorIndex(t.inY + r, H) * W;
@@ -241,7 +255,10 @@ function writeTile(out, OW, y, t, scale, bandY) {
   let pw = mw;
   if (scale !== MODEL_SCALE) {
     pw = t.inW * scale;
-    planes = planes.map((p) => resizePlane(p, mw, mh, pw, t.inH * scale));
+    const size = pw * t.inH * scale;
+    planes = planes.map((p, c) =>
+      resizePlane(p, mw, mh, pw, t.inH * scale, scratchBuffer(`plane${c}`, size)),
+    );
   }
   const [R, G, B] = planes;
   const offX = (t.x - t.inX) * scale;
@@ -330,12 +347,12 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
     throw new Error(`On phones JPG/WebP are limited to ${limit} MP (${OW}x${OH}). Choose PNG.`);
   }
   const px = readPixels(bitmap);
-  bitmap.close();
   const alpha = hasAlpha(px);
   let alphaResizer = null;
   if (alpha) {
-    // Alpha skips the AI: it is Lanczos-resized on its own, band by band.
-    const a = new Float32Array(W * H);
+    // Alpha skips the AI: it is Lanczos-resized on its own, band by band. Bytes, not
+    // floats: the resizer reads any typed array and this plane lives for the whole run.
+    const a = new Uint8Array(W * H);
     for (let i = 0; i < a.length; i++) a[i] = px[i * 4 + 3];
     alphaResizer = createPlaneResizer(a, W, H, OW, OH);
   }
