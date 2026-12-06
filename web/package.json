@@ -6,6 +6,6 @@
     "test": "node --test 'domain/*.test.js'",
     "vendor": "scripts/fetch-vendor.sh",
     "serve": "python3 -m http.server 8000",
-    "format": "npx -y prettier@3 --write app.js style.css index.html domain/"
+    "format": "npx -y prettier@3 --write app.js inference-worker.js style.css index.html domain/"
   }
 }

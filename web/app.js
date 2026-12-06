@@ -219,17 +219,90 @@ function showUnfinishedRun() {
 
 // ---------- pipeline ----------
 
-async function getSession(backend, precision) {
+// The model runs in a worker that is terminated after each image: ONNX Runtime holds
+// ~100+ MB (WebAssembly memory never shrinks) that phones need back for showing and
+// saving the result. Costs a model load (~1-2s) per run.
+async function createWorkerRunner(backend, precision) {
+  const worker = new Worker(new URL("./inference-worker.js", import.meta.url), {
+    type: "module",
+  });
+  let pending = null;
+  const call = (msg, transfer) =>
+    new Promise((resolve, reject) => {
+      pending = { resolve, reject };
+      worker.postMessage(msg, transfer);
+    });
+  worker.onmessage = ({ data }) => {
+    const p = pending;
+    pending = null;
+    if (data.ok) p?.resolve(data);
+    else p?.reject(new Error(data.error));
+  };
+  worker.onerror = (e) => {
+    e.preventDefault();
+    pending?.reject(new Error(e.message || "inference worker failed to start"));
+    pending = null;
+  };
+  try {
+    await call({
+      type: "load",
+      modelUrl: MODEL_URLS[precision],
+      backend,
+      wasmPaths: ort.env.wasm.wasmPaths,
+      // The GPU backend does not use the CPU thread pool; each pool thread is a nested worker.
+      numThreads: backend === "webgpu" ? 1 : ort.env.wasm.numThreads,
+    });
+  } catch (e) {
+    worker.terminate();
+    throw e;
+  }
+  return {
+    kind: "worker",
+    async run(input, dims) {
+      const r = await call({ type: "run", input, dims }, [input.buffer]);
+      // The input buffer was transferred away and back; keep reusing it.
+      scratch.set("input", new Float32Array(r.input.buffer));
+      return r.output;
+    },
+    dispose: () => worker.terminate(),
+  };
+}
+
+// Fallback when the worker can't run the model (e.g. a browser without WebGPU in workers).
+// This session stays loaded for the page's lifetime.
+async function createMainRunner(backend, precision) {
   const key = `${backend}/${precision}`;
   if (!state.sessions.has(key)) {
-    const t0 = performance.now();
     const session = await ort.InferenceSession.create(MODEL_URLS[precision], {
       executionProviders: [backend],
       graphOptimizationLevel: "all",
     });
-    state.sessions.set(key, { session, loadMs: performance.now() - t0 });
+    state.sessions.set(key, session);
   }
-  return state.sessions.get(key);
+  const session = state.sessions.get(key);
+  return {
+    kind: "main thread",
+    async run(input, dims) {
+      const tensor = new ort.Tensor("float32", input, dims);
+      const { output } = await session.run({ input: tensor });
+      const y = output.data;
+      tensor.dispose();
+      output.dispose();
+      return y;
+    },
+    dispose() {},
+  };
+}
+
+async function createRunner(backend, precision) {
+  try {
+    return await createWorkerRunner(backend, precision);
+  } catch (e) {
+    console.warn("Worker runner failed, using the main thread:", e);
+    const runner = await createMainRunner(backend, precision);
+    runner.kind += ` (worker failed: ${e.message})`;
+    return runner;
+  }
 }
 
 function readPixels(bitmap) {
@@ -261,7 +334,7 @@ function scratchBuffer(name, length) {
 }
 
 // Builds the CHW float input for one tile; out-of-image context is mirrored like ncnn does.
-// The tensor views a reused buffer, so it must be run before the next tile is built.
+// Returns a view of a reused buffer, so it must be run before the next tile is built.
 function tileInput(px, W, H, t) {
   const plane = t.inW * t.inH;
   const data = scratchBuffer("input", 3 * plane);
@@ -276,7 +349,7 @@ function tileInput(px, W, H, t) {
       data[2 * plane + o] = px[s + 2] / 255;
     }
   }
-  return new ort.Tensor("float32", data, [1, 3, t.inH, t.inW]);
+  return data;
 }
 
 // Copies the tile's centre (context cropped off) into the band's RGBA buffer, whose first
@@ -396,8 +469,10 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
 
   onProgress(0, "Loading model…");
   crumb("loading model");
-  const { session, loadMs } = await getSession(backend, precision);
-  times.modelLoad = loadMs;
+  t0 = performance.now();
+  const runner = await createRunner(backend, precision);
+  times.modelLoad = performance.now() - t0;
+  times.runner = runner.kind;
 
   const tiles = planTiles(W, H, tileSize);
   const bands = planBands(tiles);
@@ -408,40 +483,45 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
   const band = new Uint8ClampedArray(OW * bands[0].h * scale * 4);
   const tileMs = [];
   let n = 0;
-  for (const [bi, b] of bands.entries()) {
-    t0 = performance.now();
-    for (const t of b.tiles) {
-      if (state.cancelled) throw new Error("Cancelled.");
-      crumb(`AI tile ${n + 1}/${tiles.length}`);
-      const ts = performance.now();
-      const input = tileInput(px, W, H, t);
-      const { output } = await session.run({ input });
-      writeTile(band, OW, output.data, t, scale, b.y);
-      input.dispose();
-      output.dispose();
-      tileMs.push(performance.now() - ts);
-      n++;
-      const avg =
-        tileMs.length > 1
-          ? tileMs.slice(1).reduce((a, c) => a + c, 0) / (tileMs.length - 1)
-          : tileMs[0];
-      const eta = Math.round((avg * (tiles.length - n)) / 1000);
-      onProgress(n / tiles.length, `AI pass: tile ${n}/${tiles.length} · ~${eta}s left`);
-    }
-    times.inference += performance.now() - t0;
+  try {
+    for (const [bi, b] of bands.entries()) {
+      t0 = performance.now();
+      for (const t of b.tiles) {
+        if (state.cancelled) throw new Error("Cancelled.");
+        crumb(`AI tile ${n + 1}/${tiles.length}`);
+        const ts = performance.now();
+        const input = tileInput(px, W, H, t);
+        const output = await runner.run(input, [1, 3, t.inH, t.inW]);
+        writeTile(band, OW, output, t, scale, b.y);
+        tileMs.push(performance.now() - ts);
+        n++;
+        const avg =
+          tileMs.length > 1
+            ? tileMs.slice(1).reduce((a, c) => a + c, 0) / (tileMs.length - 1)
+            : tileMs[0];
+        const eta = Math.round((avg * (tiles.length - n)) / 1000);
+        onProgress(n / tiles.length, `AI pass: tile ${n}/${tiles.length} · ~${eta}s left`);
+      }
+      times.inference += performance.now() - t0;
 
-    // Only the rows this band adds (the last band overlaps the previous one).
-    const y0 = b.fromY * scale;
-    const y1 = (b.y + b.h) * scale;
-    const start = (y0 - b.y * scale) * OW * 4;
-    crumb(`encoding band ${bi + 1}/${bands.length}`);
-    t0 = performance.now();
-    if (alphaResizer) alphaResizer.rows(y0, y1, band, { stride: 4, offset: start + 3 });
-    times.resize += performance.now() - t0;
-    t0 = performance.now();
-    await sink.addRows(band, y1 - y0, start);
-    preview.addRows(band, y0, y1 - y0, start);
-    times.encode += performance.now() - t0;
+      // Only the rows this band adds (the last band overlaps the previous one).
+      const y0 = b.fromY * scale;
+      const y1 = (b.y + b.h) * scale;
+      const start = (y0 - b.y * scale) * OW * 4;
+      crumb(`encoding band ${bi + 1}/${bands.length}`);
+      t0 = performance.now();
+      if (alphaResizer) alphaResizer.rows(y0, y1, band, { stride: 4, offset: start + 3 });
+      times.resize += performance.now() - t0;
+      t0 = performance.now();
+      await sink.addRows(band, y1 - y0, start);
+      preview.addRows(band, y0, y1 - y0, start);
+      times.encode += performance.now() - t0;
+    }
+  } finally {
+    // Free the model before finishing and showing the result, not on the next run.
+    crumb("freeing model");
+    runner.dispose();
+    scratch.clear();
   }
 
   onProgress(1, "Finishing file…");
@@ -468,7 +548,8 @@ function report(r, opts) {
     `Backend      ${opts.backend} ${opts.precision}${opts.backend === "wasm" ? ` (${e.threads} threads)` : ""}`,
     `GPU          ${e.gpu}`,
     `Tiles        ${r.tiles.length} x ${r.tiles[0].inW}x${r.tiles[0].inH} input`,
-    `Model load   ${s(r.times.modelLoad)}  (first use per backend only)`,
+    `Runner       ${r.times.runner}`,
+    `Model load   ${s(r.times.modelLoad)}${r.times.runner === "worker" ? "  (every run: freed afterwards)" : ""}`,
     `First tile   ${s(r.tileMs[0])}  (includes shader compile)`,
     `Avg tile     ${s(avg)}`,
     `AI pass      ${s(r.times.inference)}`,
