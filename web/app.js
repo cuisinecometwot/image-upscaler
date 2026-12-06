@@ -19,6 +19,8 @@ const IS_MOBILE =
     (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
 const WEBP_MAX_EDGE = 16383;
 const PREVIEW_MAX_EDGE = 1600;
+// Replaced with the commit hash by the Pages workflow, so a phone can tell which build it runs.
+const BUILD = "dev";
 
 ort.env.wasm.wasmPaths = new URL("./vendor/", import.meta.url).href;
 ort.env.wasm.numThreads = self.crossOriginIsolated
@@ -93,7 +95,8 @@ async function detectEnv() {
     row("GPU", env.gpu) +
     row("shader-f16", env.f16 ? "yes" : "no") +
     row("CPU threads", `${env.threads}${env.isolated ? "" : " (not cross-origin isolated)"}`) +
-    row("Browser", env.ua);
+    row("Browser", env.ua) +
+    row("Build", BUILD);
   if (!env.webgpu) ui.backend.value = "wasm";
   if (!env.f16) ui.precision.value = "fp32";
 }
@@ -182,6 +185,37 @@ document.addEventListener("paste", (e) => {
   const file = [...e.clipboardData.files].find(isImage);
   if (file) setFile(file);
 });
+
+// ---------- last-run breadcrumb ----------
+
+// A phone that runs out of memory kills the tab without any error, so each step is saved
+// before it starts; after the reload the page can say where the last run died.
+const CRUMB_KEY = "upscale:last-run";
+const FINISHED_STEPS = new Set(["done", "failed", "cancelled"]);
+let lastRun = {};
+
+function crumb(step, extra) {
+  lastRun = { ...lastRun, ...extra, step, at: Date.now() };
+  try {
+    localStorage.setItem(CRUMB_KEY, JSON.stringify(lastRun));
+  } catch {
+    // Storage blocked (private mode etc.): the run itself must not fail over it.
+  }
+}
+
+function showUnfinishedRun() {
+  let c = null;
+  try {
+    c = JSON.parse(localStorage.getItem(CRUMB_KEY));
+  } catch {}
+  if (!c?.step || FINISHED_STEPS.has(c.step)) return;
+  const min = Math.round((Date.now() - c.at) / 60000);
+  const when = min < 1 ? "just now" : `${min} min ago`;
+  ui.status.textContent =
+    `The last run (${when}) didn't finish: the page reloaded, most likely because ` +
+    `the browser ran out of memory. ${c.job}${c.size ? `, ${c.size}` : ""}. ` +
+    `Stopped at: ${c.step}. Build ${c.build}.`;
+}
 
 // ---------- pipeline ----------
 
@@ -327,12 +361,14 @@ function previewToBlob(p) {
 async function upscale(file, { scale, backend, precision, tileSize, format }, onProgress) {
   const times = { inference: 0, resize: 0, encode: 0 };
   let t0 = performance.now();
+  crumb("decoding image");
   const bitmap = await createImageBitmap(file);
   const W = bitmap.width,
     H = bitmap.height;
   const target = targetSize(W, H, scale);
   const OW = target.width,
     OH = target.height;
+  crumb("reading pixels", { size: `${W}x${H} -> ${OW}x${OH}` });
   if (OW * OH > MAX_OUTPUT_PIXELS) {
     bitmap.close();
     throw new Error(`Image too large for this test page (${W}x${H} -> ${OW}x${OH}).`);
@@ -359,6 +395,7 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
   times.decode = performance.now() - t0;
 
   onProgress(0, "Loading model…");
+  crumb("loading model");
   const { session, loadMs } = await getSession(backend, precision);
   times.modelLoad = loadMs;
 
@@ -371,10 +408,11 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
   const band = new Uint8ClampedArray(OW * bands[0].h * scale * 4);
   const tileMs = [];
   let n = 0;
-  for (const b of bands) {
+  for (const [bi, b] of bands.entries()) {
     t0 = performance.now();
     for (const t of b.tiles) {
       if (state.cancelled) throw new Error("Cancelled.");
+      crumb(`AI tile ${n + 1}/${tiles.length}`);
       const ts = performance.now();
       const input = tileInput(px, W, H, t);
       const { output } = await session.run({ input });
@@ -396,6 +434,7 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
     const y0 = b.fromY * scale;
     const y1 = (b.y + b.h) * scale;
     const start = (y0 - b.y * scale) * OW * 4;
+    crumb(`encoding band ${bi + 1}/${bands.length}`);
     t0 = performance.now();
     if (alphaResizer) alphaResizer.rows(y0, y1, band, { stride: 4, offset: start + 3 });
     times.resize += performance.now() - t0;
@@ -406,9 +445,11 @@ async function upscale(file, { scale, backend, precision, tileSize, format }, on
   }
 
   onProgress(1, "Finishing file…");
+  crumb("finishing file");
   t0 = performance.now();
   const blob = await sink.finish();
   times.encode += performance.now() - t0;
+  crumb("making preview");
   const previewBlob = await previewToBlob(preview.finish());
 
   return { blob, preview: previewBlob, W, H, target, tiles, tileMs, times, alpha };
@@ -454,6 +495,14 @@ ui.run.addEventListener("click", async () => {
   ui.cancel.hidden = false;
   ui.progress.hidden = false;
   ui.progress.value = 0;
+  lastRun = {};
+  const fmt = opts.format.slice(6).toUpperCase();
+  const kb = state.file.size / 1024;
+  const fileSize = kb < 1024 ? `${kb.toFixed(0)} KB` : `${(kb / 1024).toFixed(1)} MB`;
+  crumb("starting", {
+    build: BUILD,
+    job: `x${opts.scale} ${fmt}, ${opts.backend} ${opts.precision}, tile ${opts.tileSize}, ${fileSize} file`,
+  });
   try {
     const r = await upscale(state.file, opts, (p, msg) => {
       ui.progress.value = p;
@@ -470,8 +519,12 @@ ui.run.addEventListener("click", async () => {
     ui.result.src = state.previewUrl;
     ui.download.download = `${state.file.name.replace(/\.[^.]+$/, "")}_x${opts.scale}.${ext}`;
     ui.resultCard.hidden = false;
+    crumb("showing preview");
+    await ui.result.decode().catch(() => {});
+    crumb("done");
     ui.status.textContent = `Done in ${(r.times.inference / 1000).toFixed(1)}s AI time.`;
   } catch (e) {
+    crumb(state.cancelled ? "cancelled" : "failed");
     console.error(e);
     const hint =
       opts.backend === "webgpu" && !state.cancelled
@@ -489,5 +542,12 @@ ui.cancel.addEventListener("click", () => {
   state.cancelled = true;
 });
 ui.copy.addEventListener("click", () => navigator.clipboard.writeText(ui.report.textContent));
+// iOS may open or decode the full-size file on download; if that kills the tab, the
+// breadcrumb says so. No event says when a download finished, so assume it did after 15s.
+ui.download.addEventListener("click", () => {
+  crumb("download tapped");
+  setTimeout(() => lastRun.step === "download tapped" && crumb("done"), 15000);
+});
 
+showUnfinishedRun();
 detectEnv();

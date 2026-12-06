@@ -34,5 +34,6 @@ Local CLI (`upscale`) that enlarges images to x2/x4/2K/4K and makes them sharper
 - Done: web fixes (`fix/web-mobile-memory`): big-output crash on phones, drag from another tab. 1500x1000 → x4 PNG: encode 6s, 13.8 MB.
 - Done: web SEO (`feature/web-seo`): keyword title/description ("free AI image upscaler online, no upload"), canonical, OG image (`web/og.png`), JSON-LD WebApplication, how-to + FAQ text, favicon, `web/sitemap.xml` (listed in the root robots.txt of the cuisinecometwot.github.io repo). Keep FAQ claims in sync with the app (e.g. the 80 MP limit).
 - Done: web band streaming (`fix/web-streaming-bands`): 4000x3000 → x2 PNG in headless Chrome (mock model) ~200 MB less peak RSS than before, output pixel-identical.
+- Done: web memory diagnostics (`feature/web-memory-diagnostics`): each step is saved to localStorage (`upscale:last-run`), so after a phone crash/reload the page says where the last run stopped; the Pages workflow stamps the commit hash into `BUILD` (shown under "This device"). Profiled peak (headless Chromium, 59 MP output) is at startup: ONNX Runtime session creation costs ~250 MB in the renderer regardless of image size.
 - Next (web): deploy to Pages, test on Windows + Linux Chrome; then decide batch/zip, 2k/4k targets, React UI.
 - Next: (ideas) parallel batch, face-restoration for photos, progress for long passes.
