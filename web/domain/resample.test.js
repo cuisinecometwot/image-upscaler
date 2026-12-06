@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { boxDownscale, resizePlane } from "./resample.js";
+import {
+  boxDownscale,
+  createBoxDownscaler,
+  createPlaneResizer,
+  resizePlane,
+} from "./resample.js";
 
 test("resizePlane keeps a flat plane flat (weights are normalised)", () => {
   const src = new Float32Array(9 * 7).fill(0.6);
@@ -51,4 +56,43 @@ test("boxDownscale averages blocks and keeps partial edge blocks", () => {
   const p = boxDownscale(rgba, 3, 1, 2);
   assert.deepEqual([p.width, p.height], [2, 1]);
   assert.deepEqual([...p.data], [50, 50, 50, 255, 50, 60, 70, 80]);
+});
+
+test("createPlaneResizer bands match a whole-plane resize", () => {
+  const sw = 31,
+    sh = 23;
+  const src = Float32Array.from({ length: sw * sh }, (_, i) => Math.cos(i * 0.91) * 100 + 120);
+  for (const [dw, dh] of [
+    [62, 46],
+    [124, 92],
+  ]) {
+    const full = resizePlane(src, sw, sh, dw, dh);
+    const r = createPlaneResizer(src, sw, sh, dw, dh);
+    const out = new Float32Array(dw * dh * 2).fill(-1);
+    for (const [y0, y1] of [
+      [0, 7],
+      [7, 30],
+      [30, dh],
+    ]) {
+      // Interleaved target with an offset, like the alpha channel of an RGBA band.
+      const band = new Float32Array((y1 - y0) * dw * 2);
+      r.rows(y0, y1, band, { stride: 2, offset: 1 });
+      for (let i = 0; i < (y1 - y0) * dw; i++) out[(y0 * dw + i) * 2 + 1] = band[i * 2 + 1];
+    }
+    for (let i = 0; i < dw * dh; i++) assert.ok(Math.abs(out[i * 2 + 1] - full[i]) < 1e-4, `${i}`);
+  }
+});
+
+test("createBoxDownscaler fed in row batches matches boxDownscale", () => {
+  const w = 13,
+    h = 11;
+  const rgba = Uint8ClampedArray.from({ length: w * h * 4 }, (_, i) => (i * 37) % 256);
+  const whole = boxDownscale(rgba, w, h, 4);
+  const d = createBoxDownscaler(w, h, 4);
+  d.addRows(rgba, 0, 5);
+  // Offset start, like a band whose first rows were already emitted.
+  const rest = new Uint8ClampedArray((h - 5 + 1) * w * 4);
+  rest.set(rgba.subarray(5 * w * 4), w * 4);
+  d.addRows(rest, 5, h - 5, w * 4);
+  assert.deepEqual(d.finish(), whole);
 });

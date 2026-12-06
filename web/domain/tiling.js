@@ -51,3 +51,22 @@ export function targetSize(width, height, scale) {
   if (scale !== 2 && scale !== 4) throw new RangeError("scale must be 2 or 4");
   return { width: width * scale, height: height * scale };
 }
+
+// Groups planTiles' row-major output into horizontal bands (tiles sharing a y), so the
+// pipeline can finish, encode and drop one band of output rows at a time. `fromY` is the
+// first source row the band adds: the last band is shifted up to stay inside the image
+// and overlaps the one before it, and those rows must not be emitted twice.
+export function planBands(tiles) {
+  const bands = [];
+  let done = 0;
+  for (const t of tiles) {
+    const last = bands[bands.length - 1];
+    if (last && last.y === t.y) {
+      last.tiles.push(t);
+      continue;
+    }
+    bands.push({ y: t.y, h: t.h, fromY: Math.max(done, t.y), tiles: [t] });
+    done = t.y + t.h;
+  }
+  return bands;
+}
