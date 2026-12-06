@@ -37,6 +37,11 @@ jobs:
       - name: Fetch ONNX Runtime, coi-serviceworker
         run: scripts/fetch-vendor.sh
 
+      - name: Stamp build version
+        run: |
+          sed -i "s/^const BUILD = \"dev\";/const BUILD = \"${GITHUB_SHA::7}\";/" app.js
+          grep -q "^const BUILD = \"${GITHUB_SHA::7}\";" app.js
+
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3
